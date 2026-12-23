@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Historia powiadomień
+Comment=Przeglądaj ostatnie powiadomienia Dunsta
+Icon=preferences-desktop-notification
+Exec=sh -c "exec ~/.config/dunst/show-history"
+Categories=Utility;
+Keywords=Dunst;historia;powiadomienia;
+X-KDE-Shortcuts=Meta+N

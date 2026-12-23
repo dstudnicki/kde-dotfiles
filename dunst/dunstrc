@@ -1,9 +1,9 @@
 [global]
-    monitor = 0
+    # Ekran główny Plasmy ustawia dunstrc.d/50-plasma-monitor.conf.
     follow = none
 
-    width = (300, 420)
-    height = 300
+    width = (420, 420)
+    height = (88, 88)
     origin = top-right
     offset = (16, 16)
     gap_size = 8
@@ -24,7 +24,7 @@
     format = "<b>%s</b>\n%b"
     alignment = left
     vertical_alignment = center
-    ellipsize = middle
+    ellipsize = end
     show_age_threshold = 60
     stack_duplicates = true
     hide_duplicate_count = false
@@ -45,7 +45,7 @@
     progress_bar_corner_radius = 4
 
     sticky_history = yes
-    history_length = 50
+    history_length = 200
 
     mouse_left_click = do_action, close_current
     mouse_middle_click = context

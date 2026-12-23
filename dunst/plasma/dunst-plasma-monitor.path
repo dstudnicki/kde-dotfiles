@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch Plasma display configuration for Dunst
+PartOf=graphical-session.target
+
+[Path]
+PathChanged=%h/.config/kwinoutputconfig.json
+
+[Install]
+WantedBy=graphical-session.target

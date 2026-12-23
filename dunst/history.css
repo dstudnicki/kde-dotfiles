@@ -1,0 +1,19 @@
+window.history { background: transparent; border: 0; outline: 0; box-shadow: none; font-family: "SN Pro", sans-serif; font-size: 10pt; }
+.notification, .empty {
+    background: #1a1b26;
+    color: #c0caf5;
+    border: 2px solid #7aa2f7;
+    border-radius: 12px;
+    box-shadow: none;
+}
+.notification { padding: 18px 16px 4px; font-family: "SN Pro", sans-serif; font-size: 10pt; }
+.notification.low { border-color: #414868; color: #a9b1d6; }
+.notification.critical { border-color: #f7768e; }
+.summary { font-weight: 700; }
+.notification:hover, .notification:focus-visible { background: #222534; }
+.notification.normal:not(.current) { border-color: #53658b; }
+.notification.current { background: #202331; }
+button.quiet { background: alpha(#1a1b26, 0.90); color: #c0caf5; border: none; border-radius: 7px; box-shadow: none; min-height: 23px; min-width: 23px; padding: 1px; -gtk-icon-size: 14px; }
+button.quiet:hover, button.quiet:focus-visible { background: #32374b; color: #fff; }
+button.quiet:disabled { opacity: 0.55; }
+.empty { padding: 15px 20px; }

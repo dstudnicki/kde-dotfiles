@@ -1,0 +1,497 @@
+#!/usr/bin/python3
+from configparser import ConfigParser
+from ctypes import CDLL, RTLD_GLOBAL
+import json
+import re
+import sqlite3
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+
+# GTK layer shell must load before GTK opens its Wayland connection.
+layer_lib = Path.home() / ".local/lib/dunst-history"
+try:
+    CDLL("libgtk4-layer-shell.so.0", RTLD_GLOBAL)
+    local_library = False
+except OSError:
+    CDLL(str(layer_lib / "libgtk4-layer-shell.so.0"), RTLD_GLOBAL)
+    local_library = True
+
+import gi
+
+if local_library:
+    gi.Repository.get_default().prepend_search_path(str(layer_lib))
+gi.require_version("Gtk4LayerShell", "1.0")
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GioUnix, GLib, Gtk, Gtk4LayerShell as Layer, Pango
+
+TITLE = "Historia powiadomień"
+CARD_HEIGHT = 88
+CARD_STEP = 76
+VISIBLE_CARDS = 4
+VERTICAL = Gtk.Orientation.VERTICAL
+
+
+def label(text, style):
+    widget = Gtk.Label(label=text, xalign=0)
+    widget.set_wrap(True)
+    widget.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    widget.add_css_class(style)
+    return widget
+
+
+def app_icon(entry):
+    theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+    name = entry["appname"].lower()
+    path = Path(entry["icon_path"])
+    if path.is_absolute() and path.is_file():
+        image = Gtk.Image.new_from_file(str(path))
+    else:
+        candidates = (entry["icon_path"], name, name + "-desktop")
+        icon = next((value for value in candidates if value and theme.has_icon(value)),
+                    "preferences-desktop-notification-symbolic")
+        image = Gtk.Image.new_from_icon_name(icon)
+    image.set_pixel_size(32)
+    image.set_valign(Gtk.Align.CENTER)
+    return image
+
+
+def notification_tile(item):
+    card = Gtk.Button()
+    card.add_css_class("notification")
+    card.add_css_class(item["urgency"].lower() or "normal")
+    row = Gtk.Box(spacing=12)
+    row.append(app_icon(item))
+    lines = Gtk.Box(orientation=VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+    lines.set_hexpand(True)
+    title = Gtk.Label(label=" ".join((item["summary"] or item["appname"]).split()), xalign=0)
+    title.set_ellipsize(Pango.EllipsizeMode.END)
+    title.add_css_class("summary")
+    lines.append(title)
+    if item["body"]:
+        try:
+            _, _, body, _ = Pango.parse_markup(item["body"], -1, "\x00")
+        except GLib.Error:
+            body = item["body"]
+        body = label(" ".join(body.split()), "message")
+        body.set_lines(2)
+        body.set_ellipsize(Pango.EllipsizeMode.END)
+        lines.append(body)
+    row.append(lines)
+    card.set_child(row)
+    return card
+
+
+def resolve_app(item):
+    cache = Path(GLib.get_user_runtime_dir()) / "dunst-history-sources.sqlite"
+    if cache.is_file():
+        try:
+            with sqlite3.connect(f"{cache.as_uri()}?mode=ro", uri=True) as db:
+                row = db.execute("SELECT desktop FROM sources WHERE id=? AND stamp=?",
+                                 (item["id"], item["stamp"])).fetchone()
+            if row and "/" not in row[0]:
+                app = GioUnix.DesktopAppInfo.new(row[0].removesuffix(".desktop") + ".desktop")
+                if app:
+                    return app
+        except (sqlite3.Error, TypeError):
+            pass
+    name = item["appname"].casefold()
+    apps = Gio.AppInfo.get_all()
+    for app in apps:
+        if (app.get_id() or "").removesuffix(".desktop").casefold() == name:
+            return app
+    matches = [app for app in apps if app.get_name().casefold() == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def activate_source(bus, item, context):
+    app = resolve_app(item)
+    identities = {item["appname"].casefold()}
+    if app:
+        identities.update(value.casefold() for value in
+                          (app.get_id().removesuffix(".desktop"), app.get_startup_wm_class(), app.get_name())
+                          if value)
+
+    def call(path, interface, method, args):
+        return bus.call_sync("org.kde.KWin", path, interface, method, args, None,
+                             Gio.DBusCallFlags.NONE, 1500, None).unpack()
+
+    try:
+        # Match can also return window titles. Verify the app identity with KWin.
+        search = app.get_name() if app else item["appname"]
+        matches, = call("/WindowsRunner", "org.kde.krunner1", "Match", GLib.Variant("(s)", (search,)))
+        for match_id, *_ in matches:
+            if not match_id.startswith("0_"):
+                continue
+            info, = call("/KWin", "org.kde.KWin", "getWindowInfo", GLib.Variant("(s)", (match_id[2:],)))
+            if any(info.get(k, "").casefold() in identities for k in ("desktopFile", "resourceClass", "resourceName")):
+                call("/WindowsRunner", "org.kde.krunner1", "Run", GLib.Variant("(ss)", (match_id, "")))
+                return True
+    except GLib.Error:
+        pass
+    if not app:
+        return False
+    if app.get_id() == "org.kde.spectacle.desktop" and "OpenWithoutScreenshot" in app.list_actions():
+        app.launch_action("OpenWithoutScreenshot", context)
+        return True
+    return app.launch([], context)
+
+
+def read_history():
+    result = subprocess.run(["dunstctl", "history"], capture_output=True, check=True, timeout=3)
+    boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    entries = []
+    for raw in json.loads(result.stdout)["data"][0]:
+        item = {key: raw.get(key, {}).get("data") or ""
+                for key in ("appname", "summary", "body", "icon_path", "urgency", "message")}
+        item["id"] = raw["id"]["data"]
+        item["stamp"] = raw["timestamp"]["data"] // 1000
+        item["appname"] = item["appname"] or "Powiadomienie"
+        item["when"] = datetime.fromtimestamp(boot + raw["timestamp"]["data"] / 1_000_000)
+        entries.append(item)
+    return sorted(entries, key=lambda entry: entry["when"], reverse=True)
+
+
+def panel_geometry():
+    directory = Path(__file__).parent
+    config = ConfigParser(interpolation=None, strict=False)
+    config.read([directory / "dunstrc", *sorted((directory / "dunstrc.d").glob("*.conf"))])
+    settings = config["global"]
+    outputs = list(Gdk.Display.get_default().get_monitors())
+    monitor = next((output for output in outputs
+                    if output.get_connector() == settings.get("monitor")), outputs[0])
+    offset = re.findall(r"\d+", settings.get("offset", "16, 16"))
+    x, y = map(int, offset) if len(offset) == 2 else (16, 16)
+    widths = re.findall(r"\d+", settings.get("width", "420"))
+    rect = monitor.get_geometry()
+    width = min(int(widths[-1]) if widths else 420, rect.width - x * 2)
+    return monitor, x, y, width
+
+
+class HistoryPanel(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=TITLE, decorated=False, resizable=False)
+        monitor, x, y, self.card_width = panel_geometry()
+        Layer.init_for_window(self)
+        Layer.set_namespace(self, "dunst-history")
+        Layer.set_monitor(self, monitor)
+        Layer.set_layer(self, Layer.Layer.OVERLAY)
+        Layer.set_keyboard_mode(self, Layer.KeyboardMode.ON_DEMAND)
+        Layer.set_exclusive_zone(self, 0)
+        for edge, margin in ((Layer.Edge.TOP, y), (Layer.Edge.RIGHT, x)):
+            Layer.set_anchor(self, edge, True)
+            Layer.set_margin(self, edge, margin)
+        self.add_css_class("history")
+        self.closing = False
+        self.refresh_id = 0
+        self.hide_timer = 0
+        pointer = Gtk.EventControllerMotion()
+        pointer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        pointer.connect("enter", self.cancel_auto_hide)
+        pointer.connect("leave", self.start_auto_hide)
+        self.add_controller(pointer)
+
+        self.entries = []
+        self.history_state = None
+        self.index = 0
+        self.position = 0.0
+        self.animation = 0
+        self.snap_timer = 0
+        self.wheel_remainder = 0.0
+        self.tiles = []
+        self.panel = Gtk.Box(spacing=5, halign=Gtk.Align.END)
+        tools = Gtk.Box(orientation=VERTICAL, spacing=3, valign=Gtk.Align.START)
+        self.clear = Gtk.Button.new_from_icon_name("edit-clear-history-symbolic")
+        self.clear.set_tooltip_text("Wyczyść całą historię")
+        self.clear.connect("clicked", self.clear_history)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic")
+        close.set_tooltip_text("Zamknij historię (Esc)")
+        close.connect("clicked", lambda *_: self.dismiss())
+        for button in (self.clear, close):
+            button.add_css_class("quiet")
+            tools.append(button)
+        self.panel.append(tools)
+        self.feed = Gtk.Fixed()
+        self.deck = Gtk.ScrolledWindow(valign=Gtk.Align.START)
+        self.deck.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        self.deck.set_child(self.feed)
+        self.panel.append(self.deck)
+
+        wheel = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        wheel.connect("scroll", self.on_scroll)
+        wheel.connect("scroll-end", self.finish_gesture)
+        self.panel.add_controller(wheel)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+
+        self.reveal = Gtk.Revealer(valign=Gtk.Align.START)
+        self.reveal.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
+        self.reveal.set_transition_duration(220)
+        self.reveal.set_child(self.panel)
+        self.set_child(self.reveal)
+        action = Gio.SimpleAction.new("close", None)
+        action.connect("activate", lambda *_: self.dismiss())
+        self.add_action(action)
+        app.set_accels_for_action("win.close", ["Escape", "<Control>w"])
+        self.reload()
+
+        self.bus = app.get_dbus_connection()
+        self.subscriptions = [
+            self.bus.signal_subscribe("org.freedesktop.Notifications", interface, signal,
+                                      "/org/freedesktop/Notifications", None,
+                                      Gio.DBusSignalFlags.NONE, self.history_changed)
+            for interface, signal in (
+                ("org.freedesktop.Notifications", "NotificationClosed"),
+                ("org.dunstproject.cmd0", "NotificationHistoryRemoved"),
+                ("org.dunstproject.cmd0", "NotificationHistoryCleared"))
+        ]
+        self.connect("close-request", self.cleanup)
+
+    def history_changed(self, *_):
+        if not self.closing and not self.refresh_id:
+            self.refresh_id = GLib.timeout_add(100, self.reload)
+
+    def reload(self, error=None):
+        self.refresh_id = 0
+        try:
+            entries = read_history()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            entries = []
+            error = "Nie udało się odczytać historii."
+        state = (error, [(item["id"], item["stamp"], item["summary"], item["body"],
+                          item["icon_path"], item["urgency"], item["appname"]) for item in entries])
+        if state == self.history_state:
+            return GLib.SOURCE_REMOVE
+        self.history_state = state
+        selected = self.entries[self.index]["id"] if self.index else None
+        self.stop_motion()
+        self.entries = entries
+        self.index = next((i for i, entry in enumerate(entries) if entry["id"] == selected), 0)
+        self.clear.set_sensitive(bool(entries))
+        self.tiles.clear()
+        for child in list(self.feed):
+            self.feed.remove(child)
+        if error or not entries:
+            self.feed.put(label(error or "Historia jest pusta.", "empty"), 0, 0)
+            total_height = CARD_HEIGHT
+        else:
+            for item in entries:
+                button = notification_tile(item)
+                self.bind_source(button, item)
+                # Overlay children fill this exact allocation even for long text.
+                slot = Gtk.Overlay()
+                slot.set_size_request(self.card_width, CARD_HEIGHT)
+                slot.set_child(Gtk.Box())
+                slot.add_overlay(button)
+                self.tiles.append(slot)
+            # Newer cards paint and receive clicks above older ones.
+            for i in reversed(range(len(self.tiles))):
+                self.feed.put(self.tiles[i], 0, i * CARD_STEP)
+            total_height = CARD_HEIGHT + (len(entries) - 1) * CARD_STEP
+            if len(entries) > 1:
+                total_height += CARD_HEIGHT - CARD_STEP
+        # Reserve the last card's pull-out space before the first scroll frame.
+        bottom = Gtk.Box()
+        bottom.set_size_request(1, 1)
+        bottom.set_can_target(False)
+        self.feed.put(bottom, 0, total_height - 1)
+        visible_height = CARD_HEIGHT + (VISIBLE_CARDS - 1) * CARD_STEP
+        self.deck.set_size_request(self.card_width, min(total_height, visible_height))
+        self.position = float(self.index)
+        self.place_cards(self.position, reset=True)
+        self.add_tick_callback(self.restore_view)
+        self.set_default_size(1, 1)
+        return GLib.SOURCE_REMOVE
+
+    def restore_view(self, *_):
+        self.scroll_view(self.position)
+        return GLib.SOURCE_REMOVE
+
+    def scroll_view(self, position):
+        # Move the viewport only once focus reaches the third visible row.
+        # This leaves an older message in view while reading the current one.
+        self.deck.get_vadjustment().set_value(max(0, position - (VISIBLE_CARDS - 2)) * CARD_STEP)
+
+    def place_cards(self, position, reset=False):
+        old = self.position
+        self.position = position
+        if not self.tiles:
+            return
+        start = 0 if reset else max(0, int(min(old, position)) - 1)
+        stop = len(self.tiles) if reset else min(len(self.tiles), int(max(old, position)) + 3)
+        for i in range(start, stop):
+            slot = self.tiles[i]
+            weight = max(0, 1 - abs(i - position))
+            # Pull just the chosen card out from under its upper neighbour.
+            offset = (CARD_HEIGHT - CARD_STEP) * weight if i else 0
+            self.feed.move(slot, 0, i * CARD_STEP + offset)
+            button = slot.get_last_child()
+            if i == round(position):
+                button.add_css_class("current")
+            else:
+                button.remove_css_class("current")
+        self.scroll_view(position)
+
+    def stop_motion(self):
+        if self.animation:
+            self.remove_tick_callback(self.animation)
+            self.animation = 0
+        if self.snap_timer:
+            GLib.source_remove(self.snap_timer)
+            self.snap_timer = 0
+
+    def select_entry(self, index):
+        self.stop_motion()
+        if not self.entries:
+            return
+        self.index = max(0, min(index, len(self.entries) - 1))
+        start = self.position
+        end = self.index
+        if start == end or not self.get_settings().get_property("gtk-enable-animations"):
+            self.place_cards(float(end))
+            return
+        begin = GLib.get_monotonic_time()
+
+        def advance(widget, clock):
+            elapsed = max(0.0, min(1.0, (clock.get_frame_time() - begin) / 170_000))
+            self.place_cards(start + (end - start) * (1 - (1 - elapsed) ** 3))
+            if elapsed >= 1:
+                self.animation = 0
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        self.animation = self.add_tick_callback(advance)
+
+    def bind_source(self, button, item):
+        button.set_tooltip_text(f'Otwórz {item["appname"]} · {item["when"]:%d.%m, %H:%M}')
+        button.set_cursor_from_name("pointer")
+        button.connect("clicked", self.open_source, item)
+
+    def open_source(self, button, item):
+        if self.closing:
+            return
+        try:
+            opened = activate_source(self.bus, item, self.get_display().get_app_launch_context())
+        except GLib.Error:
+            opened = False
+        if opened:
+            self.dismiss()
+        else:
+            popover = Gtk.Popover()
+            popover.set_child(Gtk.Label(label=f'Brak okna lub programu dla „{item["appname"]}”.', wrap=True))
+            popover.set_parent(button)
+            popover.connect("closed", lambda pop: pop.unparent())
+            popover.popup()
+
+    def finish_gesture(self, *_):
+        if self.snap_timer:
+            GLib.source_remove(self.snap_timer)
+            self.snap_timer = 0
+            self.select_entry(round(self.position))
+
+    def snap_after_idle(self):
+        self.snap_timer = 0
+        self.select_entry(round(self.position))
+        return GLib.SOURCE_REMOVE
+
+    def on_scroll(self, controller, dx, dy):
+        if not dy or not self.entries:
+            return False
+        if controller.get_unit() == Gdk.ScrollUnit.SURFACE:
+            self.stop_motion()
+            pos = max(0, min(len(self.entries) - 1, self.position + dy / CARD_STEP))
+            self.place_cards(pos)
+            self.index = round(pos)
+            self.snap_timer = GLib.timeout_add(125, self.snap_after_idle)
+        else:
+            if self.wheel_remainder * dy < 0:
+                self.wheel_remainder = 0
+            self.wheel_remainder += dy
+            steps = int(self.wheel_remainder)
+            if steps:
+                self.wheel_remainder -= steps
+                self.select_entry(self.index + steps)
+        return True
+
+    def on_key(self, controller, key, keycode, state):
+        if key in (Gdk.KEY_Down, Gdk.KEY_Up):
+            self.select_entry(self.index + (1 if key == Gdk.KEY_Down else -1))
+            return True
+        return False
+
+    def clear_history(self, *_):
+        try:
+            subprocess.run(["dunstctl", "history-clear"], check=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            self.reload("Nie udało się wyczyścić historii.")
+        else:
+            self.reload()
+
+    def open(self):
+        self.present()
+        self.add_tick_callback(self.begin_slide)
+
+    def begin_slide(self, *_):
+        if not self.closing:
+            self.reveal.set_reveal_child(True)
+        return GLib.SOURCE_REMOVE
+
+    def cancel_auto_hide(self, *_):
+        if self.hide_timer:
+            GLib.source_remove(self.hide_timer)
+            self.hide_timer = 0
+
+    def start_auto_hide(self, *_):
+        if not self.closing and not self.hide_timer:
+            self.hide_timer = GLib.timeout_add(2000, self.auto_hide)
+
+    def auto_hide(self):
+        self.hide_timer = 0
+        self.dismiss()
+        return GLib.SOURCE_REMOVE
+
+    def dismiss(self):
+        if self.closing:
+            return
+        self.closing = True
+        self.cancel_auto_hide()
+        self.reveal.set_reveal_child(False)
+        delay = self.reveal.get_transition_duration() if self.get_settings().get_property("gtk-enable-animations") else 0
+        GLib.timeout_add(delay + 16, self.close)
+
+    def cleanup(self, *_):
+        self.cancel_auto_hide()
+        self.stop_motion()
+        if self.refresh_id:
+            GLib.source_remove(self.refresh_id)
+        for subscription in self.subscriptions:
+            self.bus.signal_unsubscribe(subscription)
+        return False
+
+
+def activate(app):
+    windows = app.get_windows()
+    if windows:
+        windows[0].dismiss()
+    else:
+        HistoryPanel(app).open()
+
+
+def startup(app):
+    Gtk.Settings.get_default().set_property("gtk-interface-color-scheme", Gtk.InterfaceColorScheme.DARK)
+    provider = Gtk.CssProvider()
+    provider.load_from_path(str(Path(__file__).with_name("history.css")))
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                                             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+if __name__ == "__main__":
+    app = Gtk.Application(application_id="local.dunst.History")
+    app.connect("startup", startup)
+    app.connect("activate", activate)
+    raise SystemExit(app.run())

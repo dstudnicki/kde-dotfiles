@@ -1,0 +1,17 @@
+#!/usr/bin/bash
+set -eu -o pipefail
+
+monitor=$(kscreen-doctor -j | jq -er 'first(.outputs[] | select(.connected and .enabled and .priority == 1) | .name)')
+directory="${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc.d"
+file="$directory/50-plasma-monitor.conf"
+mkdir -p "$directory"
+temp=$(mktemp "$directory/.monitor.XXXXXX")
+trap 'rm -f -- "$temp"' EXIT
+printf '[global]\n    monitor = %s\n' "$monitor" > "$temp"
+if cmp -s -- "$temp" "$file"; then
+    exit 0
+fi
+mv -- "$temp" "$file"
+if [[ $(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.Notifications) == 'b true' ]]; then
+    dunstctl reload
+fi

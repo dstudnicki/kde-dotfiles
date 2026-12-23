@@ -1,0 +1,13 @@
+#!/usr/bin/python3
+import os
+import sqlite3
+from pathlib import Path
+
+desktop = os.environ.get("DUNST_DESKTOP_ENTRY", "")
+if desktop and "/" not in desktop:
+    path = Path(os.environ["XDG_RUNTIME_DIR"]) / "dunst-history-sources.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS sources (id INTEGER, stamp INTEGER, desktop TEXT, PRIMARY KEY(id, stamp))")
+        db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?)",
+                   (int(os.environ["DUNST_ID"]), int(os.environ["DUNST_TIMESTAMP"]), desktop))
+        db.execute("DELETE FROM sources WHERE rowid IN (SELECT rowid FROM sources ORDER BY stamp DESC LIMIT -1 OFFSET 512)")

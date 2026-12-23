@@ -1,0 +1,10 @@
+[Unit]
+Description=Select Plasma's primary monitor in Dunst
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/dunst/sync-plasma-monitor
+
+[Install]
+WantedBy=graphical-session.target
